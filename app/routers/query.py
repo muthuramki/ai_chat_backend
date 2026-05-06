@@ -33,14 +33,28 @@ async def run_query(
             raise HTTPException(status_code=400, detail="Potentially unsafe query blocked for Read-Only access.")
     
     # Determine if the pool is SQLite or MySQL
-    if isinstance(pool, dict) and pool.get('type') == 'sqlite':
-        # Use aiosqlite directly
-        import aiosqlite
-        async with aiosqlite.connect(pool['path']) as conn:
-            async with conn.execute(sql) as cur:
+    try:
+        if isinstance(pool, dict) and pool.get('type') == 'sqlite':
+            # Use aiosqlite directly
+            import aiosqlite
+            async with aiosqlite.connect(pool['path']) as conn:
+                conn.row_factory = aiosqlite.Row
+                async with conn.execute(sql) as cur:
+                    rows = await cur.fetchmany(200)
+            # Convert rows to dicts
+            serialized = [dict(row) for row in rows]
+            await log_audit(x_connection_id, "RAW_QUERY", sql, "SUCCESS (SQLITE)")
+            return QueryResponse(rows=serialized, row_count=len(serialized), sql=sql)
+        
+        # MySQL logic
+        async with pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(sql)
                 rows = await cur.fetchmany(200)
-        # Convert rows to dicts
-        serialized = [dict(row) for row in rows]
-        await log_audit(x_connection_id, "RAW_QUERY", sql, "SUCCESS (SQLITE)")
-        return QueryResponse(rows=serialized, row_count=len(serialized), sql=sql)
-    # Existing MySQL logic below
+        
+        await log_audit(x_connection_id, "RAW_QUERY", sql, "SUCCESS")
+        return QueryResponse(rows=rows, row_count=len(rows), sql=sql)
+        
+    except Exception as e:
+        await log_audit(x_connection_id, "RAW_QUERY", sql, f"FAILED: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))

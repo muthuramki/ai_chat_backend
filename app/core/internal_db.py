@@ -19,7 +19,7 @@ async def init_db():
             )
         """)
 
-        # ✅ Add owner_id column if missing
+        #  Add owner_id column if missing
         cursor = await db.execute("PRAGMA table_info(connections)")
         columns = [col[1] for col in await cursor.fetchall()]
 

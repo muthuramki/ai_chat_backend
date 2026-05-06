@@ -1,7 +1,7 @@
 from pydantic import BaseModel, Field
 from typing import Any, List, Dict, Optional, Literal
+from datetime import datetime
 
-# 🔹 Manual SQL Execution
 class QueryRequest(BaseModel):
     sql: str = Field(..., example="SELECT * FROM users LIMIT 10")
 
@@ -10,38 +10,28 @@ class QueryResponse(BaseModel):
     row_count: int
     sql: str
 
-
-# 🔹 AI Prompt Request
 class AIPromptRequest(BaseModel):
     prompt: str = Field(..., example="Show all users")
     history: List[Dict[str, str]] = []
-    confirm: Optional[bool] = False   # 🔥 NEW (important)
+    confirm: Optional[bool] = False
 
-
-# 🔹 AI Response (Enhanced)
 class AIPromptResponse(BaseModel):
     explanation: str
     sql: str
-
-    # 🔥 NEW FIELDS
-    type: Optional[Literal["select", "insert", "update", "delete", "truncate"]] = None
+    type: Optional[Literal["select", "insert", "update", "delete", "truncate", "alter"]] = None
     message: Optional[str] = None
     needs_confirmation: Optional[bool] = False
-
     rows: List[Dict[str, Any]] = []
     row_count: int = 0
     columns: Optional[List[str]] = None
-    queries: Optional[List[str]] = None  # List of SQL strings for cascade actions
-    form_fields: Optional[List[str]] = None # List of columns for a dynamic form
-    table_hint: Optional[str] = None # Hint for which table the form is for
+    queries: Optional[List[str]] = None
+    form_fields: Optional[List[str]] = None
+    table_hint: Optional[str] = None
 
-
-# 🔹 Schema API
 class SchemaResponse(BaseModel):
     tables: List[str]
     db_schema: Dict[str, List[str]] = Field(..., alias="schema")
 
-# 🔹 Database Connections
 class ConnectionConfig(BaseModel):
     name: str
     host: str
@@ -67,8 +57,6 @@ class ConnectionTestRequest(BaseModel):
     password: str
     database_name: str
 
-# ✅ Audit log entry response model
-from datetime import datetime
 class AuditLogResponse(BaseModel):
     id: int
     connection_id: int

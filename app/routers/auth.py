@@ -56,7 +56,7 @@ async def login(user: UserAuth):
     token = create_access_token({
         "sub": db_user['username'],
         "role": db_user['role'],
-        "user_id": db_user['id']   # ✅ IMPORTANT
+        "user_id": db_user['id']   #  IMPORTANT
     })
 
     return {
