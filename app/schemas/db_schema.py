@@ -2,23 +2,30 @@ from pydantic import BaseModel, Field
 from typing import Any, List, Dict, Optional, Literal
 from datetime import datetime
 
+
 class QueryRequest(BaseModel):
     sql: str = Field(..., example="SELECT * FROM users LIMIT 10")
+
 
 class QueryResponse(BaseModel):
     rows: List[Dict[str, Any]]
     row_count: int
     sql: str
 
+
 class AIPromptRequest(BaseModel):
     prompt: str = Field(..., example="Show all users")
     history: List[Dict[str, str]] = []
     confirm: Optional[bool] = False
 
+
 class AIPromptResponse(BaseModel):
     explanation: str
     sql: str
-    type: Optional[Literal["select", "insert", "update", "delete", "truncate", "alter"]] = None
+    # ✅ drop_table added so the router can return a typed blocked response
+    type: Optional[
+        Literal["select", "insert", "update", "delete", "truncate", "alter", "drop_table", "create_table", "create_index", "drop_index"]   
+    ] = None
     message: Optional[str] = None
     needs_confirmation: Optional[bool] = False
     rows: List[Dict[str, Any]] = []
@@ -28,9 +35,11 @@ class AIPromptResponse(BaseModel):
     form_fields: Optional[List[str]] = None
     table_hint: Optional[str] = None
 
+
 class SchemaResponse(BaseModel):
     tables: List[str]
     db_schema: Dict[str, List[str]] = Field(..., alias="schema")
+
 
 class ConnectionConfig(BaseModel):
     name: str
@@ -41,6 +50,7 @@ class ConnectionConfig(BaseModel):
     database_name: str
     role: Literal["admin", "read_only"] = "read_only"
 
+
 class ConnectionResponse(BaseModel):
     id: int
     name: str
@@ -50,12 +60,14 @@ class ConnectionResponse(BaseModel):
     database_name: str
     role: str
 
+
 class ConnectionTestRequest(BaseModel):
     host: str
     port: int = 3306
     username: str
     password: str
     database_name: str
+
 
 class AuditLogResponse(BaseModel):
     id: int

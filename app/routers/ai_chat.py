@@ -10,10 +10,27 @@ from groq import Groq
 
 router = APIRouter(prefix="/ai", tags=["ai"])
 
+# Blocks destructive DDL for all roles.
+# ALTER TABLE ... DROP COLUMN is still permitted (doesn't match this pattern).
 BLOCKED = re.compile(
-    r"\b(drop|grant|revoke)\b",
+    r"\b(drop\s+table|drop\s+database|drop\s+schema|grant|revoke)\b",
     re.IGNORECASE,
 )
+
+_groq_client: Groq | None = None
+
+def get_groq_client() -> Groq:
+    global _groq_client
+    if _groq_client is None:
+        _groq_client = Groq(api_key=settings.GROQ_API_KEY)
+    return _groq_client
+
+GROQ_MODELS = [
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+    "gemma2-9b-it",
+]
+
 
 async def fetch_schema_context(pool, conn_name: str):
     if isinstance(pool, dict) and pool.get("type") == "sqlite":
@@ -23,13 +40,14 @@ async def fetch_schema_context(pool, conn_name: str):
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ) as cur:
                 tables = [r[0] for r in await cur.fetchall()]
-            
+
             lines = [f"Database: {conn_name}\nTables:"]
             for table in tables:
                 async with conn.execute(f"PRAGMA table_info('{table}')") as col_cur:
                     cols = await col_cur.fetchall()
-                    # col[1]=name, col[2]=type, col[3]=notnull, col[4]=dflt_value, col[5]=pk
-                    col_text = ", ".join(f"{c[1]} ({c[2]}{' [MANDATORY]' if c[3] else ''})" for c in cols)
+                    col_text = ", ".join(
+                        f"{c[1]} ({c[2]}{' [MANDATORY]' if c[3] else ''})" for c in cols
+                    )
                     lines.append(f"{table}: {col_text}")
         return "\n".join(lines), tables
 
@@ -41,32 +59,88 @@ async def fetch_schema_context(pool, conn_name: str):
             for table in tables:
                 await cur.execute(f"DESCRIBE `{table}`")
                 cols = await cur.fetchall()
+
                 def is_required(c):
-                    return c[2] == 'NO' and c[4] is None and 'auto_increment' not in c[5].lower()
-                col_text = ", ".join(f"{c[0]} ({c[1]}{' [MANDATORY]' if is_required(c) else ''})" for c in cols)
+                    return c[2] == "NO" and c[4] is None and "auto_increment" not in c[5].lower()
+
+                col_text = ", ".join(
+                    f"{c[0]} ({c[1]}{' [MANDATORY]' if is_required(c) else ''})" for c in cols
+                )
                 lines.append(f"{table}: {col_text}")
     return "\n".join(lines), tables
+
+
+def _call_groq(messages: list, temperature: float = 0.1) -> str:
+    """Call Groq with automatic model fallback on rate-limit errors."""
+    client = get_groq_client()
+    last_err = None
+    for model in GROQ_MODELS:
+        try:
+            res = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=temperature,
+            )
+            return res.choices[0].message.content
+        except Exception as e:
+            if "rate_limit" in str(e).lower() and model != GROQ_MODELS[-1]:
+                last_err = e
+                continue
+            raise
+    raise last_err
+
+
+# ── Helper: extract table name from CREATE TABLE sql ─────────────────────────
+def _extract_create_table_name(sql: str) -> str | None:
+    """
+    Extracts table name from:
+      CREATE TABLE `son` (...)
+      CREATE TABLE IF NOT EXISTS sathish.`son` (...)
+      CREATE TABLE sathish.son (...)
+    """
+    match = re.search(
+        r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:\w+\.)?[`\"]?(\w+)[`\"]?\s*\(",
+        sql,
+        re.IGNORECASE,
+    )
+    return match.group(1) if match else None
+
+
+# ── Helper: rewrite CREATE TABLE to always use IF NOT EXISTS ─────────────────
+def _ensure_if_not_exists(sql: str) -> str:
+    """
+    Rewrites:
+      CREATE TABLE `son` (...)
+    to:
+      CREATE TABLE IF NOT EXISTS `son` (...)
+    """
+    return re.sub(
+        r"(CREATE\s+TABLE\s+)(?!IF\s+NOT\s+EXISTS\s+)",
+        r"\1IF NOT EXISTS ",
+        sql,
+        count=1,
+        flags=re.IGNORECASE,
+    )
 
 
 @router.post("", response_model=AIPromptResponse)
 async def ai_query(
     req: AIPromptRequest,
-    pool = Depends(get_db_pool),
-    role = Depends(get_db_role),
-    x_connection_id: int = Header(..., alias="X-Connection-ID")
+    pool=Depends(get_db_pool),
+    role=Depends(get_db_role),
+    x_connection_id: int = Header(..., alias="X-Connection-ID"),
 ):
     if not settings.GROQ_API_KEY:
         raise HTTPException(status_code=500, detail="Missing GROQ API Key")
 
     conn_config = await get_connection_by_id(x_connection_id)
-    db_name = conn_config['database_name']
+    db_name = conn_config["database_name"]
     schema_ctx, table_list = await fetch_schema_context(pool, db_name)
 
-    # ✅ FIXED: Strict pattern — only matches "show tables", "list tables", "show all tables"
-    # Does NOT match "show student table" or "show all records in student table"
+    # Fast-path: "show tables" — no AI call needed
     show_tables_pattern = re.compile(
         r"^(show|list|get|display|what(\s+are)?)\s+(all\s+)?(the\s+)?(tables?|databases?)\s*(in\s+\w+)?\s*$",
-        re.IGNORECASE
+        re.IGNORECASE,
     )
     if show_tables_pattern.search(req.prompt.strip()):
         try:
@@ -74,7 +148,9 @@ async def ai_query(
                 import aiosqlite
                 async with aiosqlite.connect(pool["path"]) as conn:
                     conn.row_factory = aiosqlite.Row
-                    async with conn.execute("SELECT name FROM sqlite_master WHERE type='table'") as cur:
+                    async with conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ) as cur:
                         rows = [dict(r) for r in await cur.fetchall()]
                         columns = ["name"]
             else:
@@ -83,17 +159,20 @@ async def ai_query(
                         await cur.execute("SHOW TABLES")
                         rows = await cur.fetchall()
                         columns = [d[0] for d in cur.description] if cur.description else []
-            
+
             await log_audit(x_connection_id, "AI_QUERY", "SHOW TABLES", "SUCCESS")
             return AIPromptResponse(
                 explanation=f"Here are all the tables in the '{db_name}' database.",
-                sql="SHOW TABLES", type="select",
-                rows=rows, columns=columns, row_count=len(rows),
+                sql="SHOW TABLES",
+                type="select",
+                rows=rows,
+                columns=columns,
+                row_count=len(rows),
             )
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
-    table_names_str = ', '.join(f'`{t}`' for t in table_list)
+    table_names_str = ", ".join(f"`{t}`" for t in table_list)
 
     system_prompt = f"""
 You are an expert MySQL assistant embedded in a database management tool.
@@ -173,6 +252,12 @@ INTENT & COMMAND RECOGNITION
 "change type of phone column to INT in student"
 → ALTER TABLE `student` MODIFY COLUMN phone INT
 
+── CREATE TABLE ────────────────────────────────────────
+"create a table named orders with id, name, amount"
+→ CREATE TABLE IF NOT EXISTS `orders` (id INT AUTO_INCREMENT, name VARCHAR(255), amount DECIMAL(10,2), PRIMARY KEY (id))
+
+IMPORTANT: ALWAYS use CREATE TABLE IF NOT EXISTS — never plain CREATE TABLE.
+
 ── AGGREGATE ───────────────────────────────────────────
 "average age of students"
 → SELECT AVG(age) AS average_age FROM `student`
@@ -189,15 +274,20 @@ MANDATORY RULES
 4. If the user requests an INSERT but provides no data, return form_fields with ALL [MANDATORY] columns
 5. DATE / TIMESTAMP fields marked [MANDATORY] (e.g. created_at, date_joined) must use NOW() in the SQL — do NOT include them in form_fields
 6. For cascade deletes, use the queries array to return multiple SQL statements in order
-7. ALTER statements are permitted for schema changes
+7. ALTER statements are permitted for schema changes (ADD COLUMN, DROP COLUMN, MODIFY COLUMN, CHANGE)
 8. Return JSON only — no markdown, no extra text outside the JSON object
+9. NEVER generate DROP TABLE, DROP DATABASE, or DROP SCHEMA statements under any circumstances.
+   If the user asks to drop a table or database, respond with:
+   {{"sql": "", "type": "select", "explanation": "DROP TABLE and DROP DATABASE are disabled for safety. Use the database management UI to delete tables or databases."}}
+10. ALL CREATE TABLE statements MUST use CREATE TABLE IF NOT EXISTS — never plain CREATE TABLE.
+11. Use type "create_table" for CREATE TABLE statements.
 
 ═══════════════════════════════════════════════════════
 RESPONSE FORMAT
 ═══════════════════════════════════════════════════════
 
 Single SQL statement:
-{{"sql": "YOUR_SQL_HERE", "type": "select|insert|update|delete|truncate|alter", "explanation": "One concise sentence."}}
+{{"sql": "YOUR_SQL_HERE", "type": "select|insert|update|delete|truncate|alter|create_table", "explanation": "One concise sentence."}}
 
 Multiple SQL statements:
 {{"sql": "", "queries": ["SQL_1", "SQL_2"], "type": "delete", "explanation": "One concise sentence."}}
@@ -215,27 +305,21 @@ Form request:
 
     messages.append({"role": "user", "content": req.prompt})
 
-    # AI Call
+    # ── AI Call ───────────────────────────────────────────────────────────────
     try:
-        client = Groq(api_key=settings.GROQ_API_KEY)
-        res = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=messages,
-            temperature=0.1,
-        )
-        raw = res.choices[0].message.content
+        raw = _call_groq(messages, temperature=0.1)
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
 
-    # Parse JSON
+    # ── Parse JSON ────────────────────────────────────────────────────────────
     try:
-        match = re.search(r'(\{.*\})', raw, re.DOTALL)
+        match = re.search(r"(\{.*\})", raw, re.DOTALL)
         if match:
             parsed = json.loads(match.group(1))
         else:
             clean = raw.replace("```json", "").replace("```", "").strip()
-            start, end = clean.find('{'), clean.rfind('}')
-            parsed = json.loads(clean[start:end+1] if start != -1 else clean)
+            start, end = clean.find("{"), clean.rfind("}")
+            parsed = json.loads(clean[start : end + 1] if start != -1 else clean)
     except Exception as e:
         print(f"DEBUG JSON Parse Error: {e} | Raw: {raw[:200]}")
         raise HTTPException(status_code=500, detail="Invalid AI response. Please try again.")
@@ -248,42 +332,59 @@ Form request:
 
     raw_type = parsed.get("type", "")
     raw_type = raw_type.lower() if isinstance(raw_type, str) else ""
-    allowed_types = {"select", "insert", "update", "delete", "truncate", "alter"}
+    allowed_types = {"select", "insert", "update", "delete", "truncate", "alter", "create_table"}
     query_type = raw_type if raw_type in allowed_types else ("select" if sql else None)
+
+    # ── Safety: enforce IF NOT EXISTS on any CREATE TABLE that slipped through ─
+    if sql and re.search(r"\bCREATE\s+TABLE\b", sql, re.IGNORECASE):
+        sql = _ensure_if_not_exists(sql)
+        query_type = "create_table"
 
     if not sql and not queries and not form_fields:
         return AIPromptResponse(
             explanation=explanation or "No query generated.", sql="", type=query_type
         )
 
-    # RBAC
-    if role == "read_only":
-        if query_type != "select":
-            await log_audit(x_connection_id, "AI_QUERY", sql or "MULTI/FORM", "BLOCKED (RBAC)")
-            raise HTTPException(status_code=403, detail="Only SELECT is allowed for Read-Only role.")
-        for q in (queries or ([sql] if sql else [])):
-            if BLOCKED.search(q):
-                await log_audit(x_connection_id, "AI_QUERY", q, "BLOCKED (UNSAFE)")
-                raise HTTPException(status_code=400, detail="Dangerous query blocked.")
+    # ── Safety: block dangerous queries for ALL roles ─────────────────────────
+    all_queries = queries or ([sql] if sql else [])
+    for q in all_queries:
+        if BLOCKED.search(q):
+            await log_audit(x_connection_id, "AI_QUERY", q, "BLOCKED (UNSAFE)")
+            raise HTTPException(
+                status_code=400,
+                detail="Dangerous query blocked. DROP TABLE, DROP DATABASE, GRANT, and REVOKE are not permitted.",
+            )
 
-    # Form
+    # ── RBAC: read_only may only SELECT ───────────────────────────────────────
+    if role == "read_only" and query_type not in ("select",):
+        await log_audit(x_connection_id, "AI_QUERY", sql or "MULTI/FORM", "BLOCKED (RBAC)")
+        raise HTTPException(
+            status_code=403, detail="Only SELECT is allowed for Read-Only role."
+        )
+
+    # ── Form response ─────────────────────────────────────────────────────────
     if form_fields:
         return AIPromptResponse(
-            explanation=explanation, sql="",
-            form_fields=form_fields, table_hint=table_hint,
-            type=query_type, needs_confirmation=False
+            explanation=explanation,
+            sql="",
+            form_fields=form_fields,
+            table_hint=table_hint,
+            type=query_type,
+            needs_confirmation=False,
         )
 
-    # Truncate confirmation
+    # ── Truncate: require confirmation ────────────────────────────────────────
     if query_type == "truncate" and not req.confirm:
         return AIPromptResponse(
-            explanation=explanation, sql=sql, queries=queries,
+            explanation=explanation,
+            sql=sql,
+            queries=queries,
             type=query_type,
             message="CAUTION: This will permanently remove ALL rows from the table. Confirm to proceed.",
-            needs_confirmation=True
+            needs_confirmation=True,
         )
 
-    # Execute
+    # ── Execute ───────────────────────────────────────────────────────────────
     try:
         target_queries = queries if queries else [sql]
         last_rows = []
@@ -315,17 +416,67 @@ Form request:
         if query_type == "select":
             await log_audit(x_connection_id, "AI_QUERY", sql, "SUCCESS")
             return AIPromptResponse(
-                explanation=explanation, sql=sql,
-                type=query_type, rows=last_rows,
-                columns=columns, row_count=len(last_rows),
+                explanation=explanation,
+                sql=sql,
+                type=query_type,
+                rows=last_rows,
+                columns=columns,
+                row_count=len(last_rows),
             )
 
-        #  ALTER - execute then show updated table
+        # CREATE TABLE — execute then show the new empty table
+        if query_type == "create_table":
+            table_name = _extract_create_table_name(sql)
+            await log_audit(x_connection_id, "AI_QUERY", sql, "SUCCESS (CREATE TABLE)")
+            try:
+                if table_name:
+                    if isinstance(pool, dict) and pool.get("type") == "sqlite":
+                        import aiosqlite
+                        async with aiosqlite.connect(pool["path"]) as conn2:
+                            conn2.row_factory = aiosqlite.Row
+                            async with conn2.execute(
+                                f"SELECT * FROM `{table_name}` LIMIT 100"
+                            ) as cur2:
+                                created_rows = [dict(r) for r in await cur2.fetchall()]
+                                created_cols = (
+                                    [d[0] for d in cur2.description] if cur2.description else []
+                                )
+                    else:
+                        async with pool.acquire() as conn2:
+                            async with conn2.cursor(aiomysql.DictCursor) as cur2:
+                                await cur2.execute(f"SELECT * FROM `{table_name}` LIMIT 100")
+                                created_rows = await cur2.fetchall()
+                                created_cols = (
+                                    [d[0] for d in cur2.description] if cur2.description else []
+                                )
+
+                    return AIPromptResponse(
+                        explanation=explanation,
+                        sql=sql,
+                        type="select",
+                        rows=created_rows,
+                        columns=created_cols,
+                        row_count=len(created_rows),
+                        message=f"✅ Table `{table_name}` created successfully.",
+                    )
+            except Exception as ct_err:
+                print(f"DEBUG CREATE TABLE post-fetch error: {ct_err}")
+
+            # Fallback if post-fetch fails
+            return AIPromptResponse(
+                explanation=explanation,
+                sql=sql,
+                type="create_table",
+                message=f"✅ Table created successfully.",
+                row_count=0,
+            )
+
+        # ALTER — execute then show updated table
         if query_type == "alter":
             await log_audit(x_connection_id, "AI_QUERY", sql, "SUCCESS (ALTER)")
             try:
                 table_match = re.search(
-                    r'ALTER\s+TABLE\s+[`"]?(\w+)[`"]?', sql, re.IGNORECASE
+                    r"ALTER\s+TABLE\s+[`\"]?(\w+)[`\"]?", sql, re.IGNORECASE
                 )
                 if table_match:
                     altered_table = table_match.group(1)
@@ -333,16 +484,22 @@ Form request:
                         import aiosqlite
                         async with aiosqlite.connect(pool["path"]) as conn2:
                             conn2.row_factory = aiosqlite.Row
-                            async with conn2.execute(f"SELECT * FROM `{altered_table}` LIMIT 100") as cur2:
+                            async with conn2.execute(
+                                f"SELECT * FROM `{altered_table}` LIMIT 100"
+                            ) as cur2:
                                 updated_rows = [dict(r) for r in await cur2.fetchall()]
-                                updated_cols = [d[0] for d in cur2.description] if cur2.description else []
+                                updated_cols = (
+                                    [d[0] for d in cur2.description] if cur2.description else []
+                                )
                     else:
                         async with pool.acquire() as conn2:
                             async with conn2.cursor(aiomysql.DictCursor) as cur2:
                                 await cur2.execute(f"SELECT * FROM `{altered_table}` LIMIT 100")
                                 updated_rows = await cur2.fetchall()
-                                updated_cols = [d[0] for d in cur2.description] if cur2.description else []
-                    
+                                updated_cols = (
+                                    [d[0] for d in cur2.description] if cur2.description else []
+                                )
+
                     return AIPromptResponse(
                         explanation=explanation,
                         sql=sql,
@@ -350,51 +507,61 @@ Form request:
                         rows=updated_rows,
                         columns=updated_cols,
                         row_count=len(updated_rows),
-                        message=" Table structure updated successfully."
+                        message="✅ Table structure updated successfully.",
                     )
-            except Exception:
-                pass
-            # Fallback
+            except Exception as alter_err:
+                print(f"DEBUG ALTER post-fetch error: {alter_err}")
+
             return AIPromptResponse(
-                explanation=explanation, sql=sql,
+                explanation=explanation,
+                sql=sql,
                 type="alter",
-                message=" Table structure updated successfully.",
-                row_count=0
+                message="✅ Table structure updated successfully.",
+                row_count=0,
             )
 
         # INSERT / UPDATE / DELETE / TRUNCATE
         await log_audit(
-            x_connection_id, "AI_QUERY",
-            str(target_queries), f"SUCCESS ({query_type.upper()})"
+            x_connection_id,
+            "AI_QUERY",
+            str(target_queries),
+            f"SUCCESS ({query_type.upper()})",
         )
         return AIPromptResponse(
             explanation=explanation,
-            sql=sql, queries=queries,
+            sql=sql,
+            queries=queries,
             type=query_type,
-            message=f" {query_type.upper()} executed successfully. ({rowcount} row(s) affected)",
-            row_count=rowcount
+            message=f"✅ {query_type.upper()} executed successfully. ({rowcount} row(s) affected)",
+            row_count=rowcount,
         )
 
     except Exception as e:
-        await log_audit(x_connection_id, "AI_QUERY", sql or str(queries), f"FAILED: {str(e)}")
+        await log_audit(
+            x_connection_id, "AI_QUERY", sql or str(queries), f"FAILED: {str(e)}"
+        )
+        # Try to get an AI explanation of the DB error
         try:
-            client = Groq(api_key=settings.GROQ_API_KEY)
-            err_res = client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
-                messages=[{
-                    "role": "user",
-                    "content": (
-                        f"The following MySQL query failed:\n`{sql or queries}`\n"
-                        f"Error: `{str(e)}`\n"
-                        f"Explain in simple terms why it failed and what the user should do to fix it."
-                    )
-                }],
+            err_explanation = _call_groq(
+                messages=[
+                    {
+                        "role": "user",
+                        "content": (
+                            f"The following MySQL query failed:\n`{sql or queries}`\n"
+                            f"Error: `{str(e)}`\n"
+                            f"Explain in simple terms why it failed and what the user should do to fix it."
+                        ),
+                    }
+                ],
                 temperature=0.1,
             )
             return AIPromptResponse(
                 explanation=f"❌ Database Error: {str(e)}",
-                message=err_res.choices[0].message.content,
-                sql=sql, type=query_type, needs_confirmation=False
+                message=err_explanation,
+                sql=sql,
+                type=query_type,
+                needs_confirmation=False,
             )
-        except:
+        except Exception as groq_err:
+            print(f"DEBUG Groq error-explanation failed: {groq_err}")
             raise HTTPException(status_code=500, detail=f"Database Error: {str(e)}")
