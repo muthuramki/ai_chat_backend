@@ -19,11 +19,13 @@ BLOCKED = re.compile(
 
 _groq_client: Groq | None = None
 
+
 def get_groq_client() -> Groq:
     global _groq_client
     if _groq_client is None:
         _groq_client = Groq(api_key=settings.GROQ_API_KEY)
     return _groq_client
+
 
 GROQ_MODELS = [
     "llama-3.3-70b-versatile",
@@ -106,6 +108,22 @@ def _extract_create_table_name(sql: str) -> str | None:
     return match.group(1) if match else None
 
 
+# ── Helper: extract database/schema name from CREATE DATABASE/SCHEMA sql ──────
+def _extract_create_db_name(sql: str) -> str | None:
+    """
+    Extracts db name from:
+      CREATE DATABASE `murugan`
+      CREATE DATABASE IF NOT EXISTS murugan
+      CREATE SCHEMA IF NOT EXISTS `chinna`
+    """
+    match = re.search(
+        r"CREATE\s+(?:DATABASE|SCHEMA)\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"]?(\w+)[`\"]?",
+        sql,
+        re.IGNORECASE,
+    )
+    return match.group(1) if match else None
+
+
 # ── Helper: rewrite CREATE TABLE to always use IF NOT EXISTS ─────────────────
 def _ensure_if_not_exists(sql: str) -> str:
     """
@@ -116,6 +134,25 @@ def _ensure_if_not_exists(sql: str) -> str:
     """
     return re.sub(
         r"(CREATE\s+TABLE\s+)(?!IF\s+NOT\s+EXISTS\s+)",
+        r"\1IF NOT EXISTS ",
+        sql,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+
+
+# ── Helper: rewrite CREATE DATABASE/SCHEMA to always use IF NOT EXISTS ────────
+def _ensure_db_if_not_exists(sql: str) -> str:
+    """
+    Rewrites:
+      CREATE DATABASE `murugan`
+      CREATE SCHEMA chinna
+    to:
+      CREATE DATABASE IF NOT EXISTS `murugan`
+      CREATE SCHEMA IF NOT EXISTS `chinna`
+    """
+    return re.sub(
+        r"(CREATE\s+(?:DATABASE|SCHEMA)\s+)(?!IF\s+NOT\s+EXISTS\s+)",
         r"\1IF NOT EXISTS ",
         sql,
         count=1,
@@ -257,6 +294,24 @@ INTENT & COMMAND RECOGNITION
 → CREATE TABLE IF NOT EXISTS `orders` (id INT AUTO_INCREMENT, name VARCHAR(255), amount DECIMAL(10,2), PRIMARY KEY (id))
 
 IMPORTANT: ALWAYS use CREATE TABLE IF NOT EXISTS — never plain CREATE TABLE.
+Use type "create_table" for CREATE TABLE statements.
+
+── CREATE DATABASE / SCHEMA ────────────────────────────
+"create schema murugan" / "create new schema murugan" / "create database murugan"
+/ "make a new database called murugan" / "new schema murugan"
+→ CREATE DATABASE IF NOT EXISTS `murugan`
+
+"create schema chinna" / "create new schema chinna" / "create database named chinna"
+→ CREATE DATABASE IF NOT EXISTS `chinna`
+
+CRITICAL RULES FOR DATABASE/SCHEMA CREATION:
+1. The word "schema" means DATABASE in MySQL context — always generate CREATE DATABASE, never CREATE TABLE.
+2. ALWAYS use CREATE DATABASE IF NOT EXISTS — never plain CREATE DATABASE.
+3. Use type "create_db" for all CREATE DATABASE / CREATE SCHEMA statements.
+4. NEVER generate CREATE TABLE when the user says "schema" or "database" without specifying columns/fields.
+5. If the user says "create schema X" or "create new schema X" → the SQL must be:
+   CREATE DATABASE IF NOT EXISTS `X`
+   NOT: CREATE TABLE IF NOT EXISTS `X` (...)
 
 ── AGGREGATE ───────────────────────────────────────────
 "average age of students"
@@ -280,14 +335,16 @@ MANDATORY RULES
    If the user asks to drop a table or database, respond with:
    {{"sql": "", "type": "select", "explanation": "DROP TABLE and DROP DATABASE are disabled for safety. Use the database management UI to delete tables or databases."}}
 10. ALL CREATE TABLE statements MUST use CREATE TABLE IF NOT EXISTS — never plain CREATE TABLE.
-11. Use type "create_table" for CREATE TABLE statements.
+11. ALL CREATE DATABASE/SCHEMA statements MUST use CREATE DATABASE IF NOT EXISTS — never plain CREATE DATABASE.
+12. Use type "create_table" for CREATE TABLE statements.
+13. Use type "create_db" for CREATE DATABASE / CREATE SCHEMA statements.
 
 ═══════════════════════════════════════════════════════
 RESPONSE FORMAT
 ═══════════════════════════════════════════════════════
 
 Single SQL statement:
-{{"sql": "YOUR_SQL_HERE", "type": "select|insert|update|delete|truncate|alter|create_table", "explanation": "One concise sentence."}}
+{{"sql": "YOUR_SQL_HERE", "type": "select|insert|update|delete|truncate|alter|create_table|create_db", "explanation": "One concise sentence."}}
 
 Multiple SQL statements:
 {{"sql": "", "queries": ["SQL_1", "SQL_2"], "type": "delete", "explanation": "One concise sentence."}}
@@ -332,13 +389,39 @@ Form request:
 
     raw_type = parsed.get("type", "")
     raw_type = raw_type.lower() if isinstance(raw_type, str) else ""
-    allowed_types = {"select", "insert", "update", "delete", "truncate", "alter", "create_table"}
+    allowed_types = {"select", "insert", "update", "delete", "truncate", "alter", "create_table", "create_db"}
     query_type = raw_type if raw_type in allowed_types else ("select" if sql else None)
 
+    # ── Safety: enforce IF NOT EXISTS on any CREATE DATABASE/SCHEMA ───────────
+    if sql and re.search(r"\bCREATE\s+(DATABASE|SCHEMA)\b", sql, re.IGNORECASE):
+        sql = _ensure_db_if_not_exists(sql)
+        query_type = "create_db"
+
     # ── Safety: enforce IF NOT EXISTS on any CREATE TABLE that slipped through ─
+    # Also: if AI wrongly generated CREATE TABLE for a "create schema" prompt, fix it
     if sql and re.search(r"\bCREATE\s+TABLE\b", sql, re.IGNORECASE):
-        sql = _ensure_if_not_exists(sql)
-        query_type = "create_table"
+        # Detect if the original prompt was asking for a schema/database, not a table
+        schema_intent = re.search(
+            r"\b(schema|database|db)\b", req.prompt, re.IGNORECASE
+        )
+        if schema_intent and not re.search(
+            r"\b(column|field|row|record|with\s+id|varchar|int|primary\s+key)\b",
+            req.prompt,
+            re.IGNORECASE,
+        ):
+            # The AI hallucinated a CREATE TABLE — convert to CREATE DATABASE
+            table_name_match = re.search(
+                r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:\w+\.)?[`\"]?(\w+)[`\"]?",
+                sql,
+                re.IGNORECASE,
+            )
+            if table_name_match:
+                db_name_extracted = table_name_match.group(1)
+                sql = f"CREATE DATABASE IF NOT EXISTS `{db_name_extracted}`"
+                query_type = "create_db"
+        else:
+            sql = _ensure_if_not_exists(sql)
+            query_type = "create_table"
 
     if not sql and not queries and not form_fields:
         return AIPromptResponse(
@@ -424,6 +507,18 @@ Form request:
                 row_count=len(last_rows),
             )
 
+        # CREATE DATABASE / SCHEMA
+        if query_type == "create_db":
+            new_db = _extract_create_db_name(sql) or "new database"
+            await log_audit(x_connection_id, "AI_QUERY", sql, f"SUCCESS (CREATE DB: {new_db})")
+            return AIPromptResponse(
+                explanation=explanation or f"Created a new database named {new_db}.",
+                sql=sql,
+                type="create_db",
+                message=f"✅ Database/Schema `{new_db}` created successfully.",
+                row_count=0,
+            )
+
         # CREATE TABLE — execute then show the new empty table
         if query_type == "create_table":
             table_name = _extract_create_table_name(sql)
@@ -467,7 +562,7 @@ Form request:
                 explanation=explanation,
                 sql=sql,
                 type="create_table",
-                message=f"✅ Table created successfully.",
+                message="✅ Table created successfully.",
                 row_count=0,
             )
 

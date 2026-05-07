@@ -22,9 +22,21 @@ class AIPromptRequest(BaseModel):
 class AIPromptResponse(BaseModel):
     explanation: str
     sql: str
-    # ✅ drop_table added so the router can return a typed blocked response
     type: Optional[
-        Literal["select", "insert", "update", "delete", "truncate", "alter", "drop_table", "create_table", "create_index", "drop_index"]   
+        Literal[
+            "select",
+            "insert",
+            "update",
+            "delete",
+            "truncate",
+            "alter",
+            "drop_table",
+            "create_table",
+            "create_db",       # ✅ CREATE DATABASE / CREATE SCHEMA
+            "create_db",        # ✅ CREATE DATABASE / CREATE SCHEMA
+            "create_index",
+            "drop_index",
+        ]
     ] = None
     message: Optional[str] = None
     needs_confirmation: Optional[bool] = False
