@@ -50,10 +50,18 @@ async def run_query(
         async with pool.acquire() as conn:
             async with conn.cursor(aiomysql.DictCursor) as cur:
                 await cur.execute(sql)
-                rows = await cur.fetchmany(200)
-        
+                # Determine if the query is a SELECT
+                if sql.strip().lower().startswith("select"):
+                    rows = await cur.fetchmany(200)
+                    row_count = len(rows)
+                    message = None
+                else:
+                    # For INSERT/UPDATE/DELETE etc., no result rows
+                    rows = []
+                    row_count = cur.rowcount
+                    message = f"{row_count} rows affected"
         await log_audit(x_connection_id, "RAW_QUERY", sql, "SUCCESS")
-        return QueryResponse(rows=rows, row_count=len(rows), sql=sql)
+        return QueryResponse(rows=rows, row_count=row_count, sql=sql, message=message)
         
     except Exception as e:
         await log_audit(x_connection_id, "RAW_QUERY", sql, f"FAILED: {str(e)}")

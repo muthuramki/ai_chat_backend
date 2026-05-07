@@ -11,6 +11,7 @@ class QueryResponse(BaseModel):
     rows: List[Dict[str, Any]]
     row_count: int
     sql: str
+    message: Optional[str] = None
 
 
 class AIPromptRequest(BaseModel):
@@ -32,8 +33,8 @@ class AIPromptResponse(BaseModel):
             "alter",
             "drop_table",
             "create_table",
-            "create_db",       # ✅ CREATE DATABASE / CREATE SCHEMA
-            "create_db",        # ✅ CREATE DATABASE / CREATE SCHEMA
+            "create_db",
+            "drop_db",
             "create_index",
             "drop_index",
         ]
@@ -61,6 +62,7 @@ class ConnectionConfig(BaseModel):
     password: str
     database_name: str
     role: Literal["admin", "read_only"] = "read_only"
+    db_type: str = "mysql"
 
 
 class ConnectionResponse(BaseModel):
@@ -71,6 +73,7 @@ class ConnectionResponse(BaseModel):
     username: str
     database_name: str
     role: str
+    db_type: str = "mysql"
 
 
 class ConnectionTestRequest(BaseModel):
@@ -79,6 +82,7 @@ class ConnectionTestRequest(BaseModel):
     username: str
     password: str
     database_name: str
+    db_type: str = "mysql"
 
 
 class AuditLogResponse(BaseModel):
