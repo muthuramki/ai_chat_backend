@@ -1,0 +1,16 @@
+
+.env
+*.env
+__pycache__/
+*.pyc
+*.pyo
+internal.db
+venv/
+
+.env
+*.env
+__pycache__/
+*.pyc
+*.pyo
+internal.db
+venv/
